@@ -1,6 +1,6 @@
 {
   "name": "@xia-sc/dsh-language-policy",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DSH host-only bundle that pins a Simplified-Chinese reasoning/response policy at the end of the system prompt",
   "license": "MIT",
   "author": "xia-sc",
@@ -39,7 +39,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": ">=0.2.1-rc.5 <0.3.0-0"
+    "dsh": ">=0.2.1-rc.5 <0.4.0-0"
   },
   "scripts": {
     "check": "node --check index.js",

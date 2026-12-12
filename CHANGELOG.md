@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 — 2026-12-12
+
+- 兼容性修复：`engines.dsh` 由 `>=0.2.1-rc.5 <0.3.0-0` 放宽到 `>=0.2.1-rc.5 <0.4.0-0`。DSH 0.3.0-rc.1 上插件此前被判 `incompatible-version` 整包跳过（`dsh: skipping profile bundle "@xia-sc/dsh-language-policy"`），现在可正常激活。
+- 运行时代码无改动：逐行核对 0.3.0-rc.1 的 `systemPrompt.section()` / `getSectionOrder()` / `context()`（只新增可选 `required`，`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200）、`webServer.register()` 与 `auth: 'required'`、Client 的 `__ModuleLoader__` 工厂形态、`plugins.bundle.config` 槽位，均与本插件用法一致；v0.2.3-alpha.2 → v0.3.0-rc.1 的升级指引没有一条命中本插件表面。
+- `test/smoke.mjs` 新增版本范围断言：`0.3.0-rc.1` / `0.3.0` / `0.2.3-alpha.2` / `0.2.1-rc.5` 被接受，`0.4.0-rc.1` 被拒绝，并随附一个最小 SemVer 比较器（不引入依赖）。
+
 ## 0.2.0 — 2026-11-24
 
 - 插件页配置：新增 `client.js`，以 `plugins.bundle.config`（key 为包名）注册表单，配置直接显示在组合包详情页的描述与组件列表之间，与 cc-studio 等插件同层；表单提供首段、团队段、每步提醒三个开关。Host 侧新增鉴权路由 `/dsh-language-policy/config`（GET/POST）与 `$DSH_HOME/dsh-language-policy/config.json`；三个 section 与每步提醒的 text 改为读实时状态，切换后下一步装配即生效，不重载插件。

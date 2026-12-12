@@ -96,7 +96,7 @@ node --check index.js
 node test/smoke.mjs
 ```
 
-`test/smoke.mjs` 断言：三个导出形态、默认文本关键字、section 名/order/`interpolate`、`enabled` 与 `text` 开关、order 回退、patch 只 `insert` 不 `override`、manifest 的 locale/icon 资源。
+`test/smoke.mjs` 断言：三个导出形态、默认文本关键字、section 名/order/`interpolate`、`enabled` 与 `text` 开关、order 回退、patch 只 `insert` 不 `override`、manifest 的 locale/icon 资源，以及 `engines.dsh` 是否接受当前 DSH 版本。
 
 ### 提示词落地检查
 
@@ -145,6 +145,18 @@ console.log({
 
 7974 − 7785 = 189 = 策略文本 187 字符 + 段落分隔符 2 字符：上游提示词逐字未变，只追加了本段。策略位于 23 个 section 之后；其后只有 DSH 自身的 runtime-context 快照（当前环境、MCP 等），该快照按架构总是排在最后。
 
+### 验证记录（2026-12-12，DSH desktop 0.3.0-rc.1）
+
+放宽 `engines.dsh` 后重载，同一会话的下一轮装配即补上三处 section（会话日志 `system/message` 的 `source.sections` 实测）：
+
+| section | order | state |
+|---|---|---|
+| `policy:response-language-lead` | 1 | active |
+| `policy:response-language-team` | 601 | active |
+| `policy:response-language` | 10201 | active |
+
+同一轮里另外三项也在场：每步 runtime context 的「语言策略提醒」；未带凭据 `GET /dsh-language-policy/config` 返回 401（路由已注册且要求鉴权，未注册的路径会落到 SPA 回退而不是 401）；插件页 `plugins.bundle.config` 上 `@xia-sc/dsh-language-policy` 的占用项为 active。`list_bundles` 中该 bundle 不再报 `incompatible-version`，行 `dsh-language-policy` 已挂载。
+
 ### 效果对照（A/B）：实测结果
 
 2026-11-04 在本机 desktop 0.2.1-rc.5 上做了 2 组 × 3 样本对照。按需求把原计划的「方案 A」换成「只靠 AGENTS.md」，两组唯一差异是系统提示词里那 189 字符的策略段（6121 − 5932），题目、模型、AGENTS.md 基线、宿主全部相同：
@@ -174,8 +186,9 @@ console.log({
 | 0.2.1-rc.5 | ✅ 已实测 | 安装、提示词注入、A/B 实验均在该版本完成 |
 | 0.2.2-rc.1 | ✅ 已实测 | 2026-11-05 验证：插件行 `enabled: true` / `fiberPhase: active`；新会话系统提示词 8012 字符、含策略段且 persona 与 AGENTS.md 均在；`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200，`order = 10201` 依旧落在提示词末尾；`section()` / `getSectionOrder()` 的实现与 0.2.1-rc.5 逐行一致 |
 | 0.2.3-alpha.2 | ✅ 已实测 | 2026-11-23 验证：desktop profile 已加载插件行；当前会话 `system/message` 共 24 个 section，末位为 `policy:response-language`（order 10201、state active、contentIndex 23），策略文本在场；`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200，`section()` / `getSectionOrder()` / `ctx.effect()` 签名未变。v0.2.2-rc.1 → v0.2.3-alpha.1 的 75 条破坏项里只有 2 条与本插件表面相交（章节化 `system/message`、Loader 条目校验），都不需要改运行时代码 |
+| 0.3.0-rc.1 | ✅ 已实测 | 2026-12-12 验证：修复只改 `engines.dsh`（`<0.3.0-0` → `<0.4.0-0`），运行时代码一行未动。逐行核对 0.3.0-rc.1 的 `@deepseek-ai/dsh-system-prompt`（`section()` / `getSectionOrder()` / `context()`，只新增可选 `required`）、`@deepseek-ai/dsh-host-webserver`（`register({ kind, path, handler, auth })` 与 `'required'` 策略）、Client 模板的 `__ModuleLoader__` 形态与 `plugins.bundle.config` 槽位，均未变；v0.2.3-alpha.2 → v0.3.0-rc.1 的升级指引没有一条命中本插件的表面 |
 
-插件依赖的 API 只有三样：`ctx.systemPrompt.section()`、`getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX')`、`ctx.effect()`；不 import 任何 DSH 包，因此不受 cordis 小版本升级影响（0.2.3-alpha.2 带的是 cordis 4.2.0-alpha.1，三者签名未变）。`engines.dsh` 声明为 `>=0.2.1-rc.5 <0.3.0-0`，覆盖这三个版本及后续 0.2.x；DSH 按含预发布的方式匹配，`0.2.3-alpha.2` 实测通过。
+插件依赖的 API 只有三样：`ctx.systemPrompt.section()`、`getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX')`、`ctx.effect()`；不 import 任何 DSH 包，因此不受 cordis 小版本升级影响（0.2.3-alpha.2 带的是 cordis 4.2.0-alpha.1，0.3.0-rc.1 下三者签名仍未变）。`engines.dsh` 声明为 `>=0.2.1-rc.5 <0.4.0-0`，覆盖 0.2.x 与 0.3.x；DSH 按含预发布的方式匹配，`0.2.3-alpha.2` 与 `0.3.0-rc.1` 均实测通过。0.3.0-rc.1 原本被 `<0.3.0-0` 挡在门外（`incompatible-version`），抬到 `<0.4.0-0` 即可，不需要版本豁免。
 
 已知例外（与版本无关）：`minimal` preset 的 persona 使用 `complete: true`，会整体覆盖系统提示词，本插件段在该 preset 下不生效；`standard` / `ptc` / `cordis` / `cc` 都是拼装式，正常生效。
 

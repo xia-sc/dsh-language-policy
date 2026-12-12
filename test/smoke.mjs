@@ -84,6 +84,73 @@ function textOf(entry) {
   return typeof entry.text === 'function' ? entry.text({}) : entry.text
 }
 
+/**
+ * Parse one `major.minor.patch[-prerelease]` version, or `null`.
+ * Only the shape this manifest's `engines.dsh` range uses is supported.
+ * @param text - version text.
+ * @returns parsed core numbers and prerelease identifiers.
+ */
+function parseSemver(text) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(text).trim())
+  if (match === null) return null
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] === undefined ? [] : match[4].split('.'),
+  }
+}
+
+/**
+ * Compare two parsed versions by SemVer precedence.
+ * @returns a negative, zero, or positive number.
+ */
+function compareSemver(a, b) {
+  for (let index = 0; index < 3; index += 1) {
+    if (a.core[index] !== b.core[index]) return a.core[index] - b.core[index]
+  }
+  if (a.pre.length === 0 || b.pre.length === 0) return b.pre.length - a.pre.length
+  for (let index = 0; index < Math.max(a.pre.length, b.pre.length); index += 1) {
+    const left = a.pre[index]
+    const right = b.pre[index]
+    if (left === undefined) return -1
+    if (right === undefined) return 1
+    const leftNumeric = /^\d+$/.test(left)
+    const rightNumeric = /^\d+$/.test(right)
+    if (leftNumeric && rightNumeric) {
+      if (Number(left) !== Number(right)) return Number(left) - Number(right)
+    } else if (leftNumeric !== rightNumeric) {
+      return leftNumeric ? -1 : 1
+    } else if (left !== right) {
+      return left < right ? -1 : 1
+    }
+  }
+  return 0
+}
+
+/**
+ * Test a version against the space-separated comparison range form used by
+ * `engines.dsh`, such as `>=0.2.1-rc.5 <0.4.0-0`.
+ * @param version - candidate version text.
+ * @param range - the comparator range.
+ * @returns whether every comparator accepts the version.
+ */
+function satisfiesRange(version, range) {
+  const candidate = parseSemver(version)
+  if (candidate === null) return false
+  return String(range).trim().split(/\s+/).every((part) => {
+    const match = /^(>=|<=|>|<|=)?(.+)$/.exec(part)
+    const bound = match === null ? null : parseSemver(match[2])
+    if (bound === null) return false
+    const order = compareSemver(candidate, bound)
+    switch (match[1] ?? '=') {
+      case '>=': return order >= 0
+      case '<=': return order <= 0
+      case '>': return order > 0
+      case '<': return order < 0
+      default: return order === 0
+    }
+  })
+}
+
 // --- exports ---------------------------------------------------------------
 check('export name', name === 'dsh-language-policy', name)
 check('inject includes systemPrompt', Array.isArray(inject) && inject.includes('systemPrompt'))
@@ -221,6 +288,11 @@ check('manifest declares the client half', pkg?.dsh?.client?.platform === 'web')
 check('manifest exports the client entry', pkg?.exports?.['./client'] === './client.js')
 check('manifest has no runtime dependencies', !pkg.dependencies || Object.keys(pkg.dependencies).length === 0)
 check('manifest lists a dsh engine range', typeof pkg?.engines?.dsh === 'string')
+check('engine range admits the running 0.3.0-rc.1', satisfiesRange('0.3.0-rc.1', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits the last verified 0.2.3-alpha.2', satisfiesRange('0.2.3-alpha.2', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits 0.2.1-rc.5', satisfiesRange('0.2.1-rc.5', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits stable 0.3.0', satisfiesRange('0.3.0', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range rejects 0.4.0-rc.1', !satisfiesRange('0.4.0-rc.1', pkg.engines.dsh), pkg.engines.dsh)
 check(
   'manifest exports locale resources and the icon',
   pkg?.exports?.['./locale/*.json'] === './locale/*.json' && pkg?.exports?.['./icon'] === './icon.svg',
