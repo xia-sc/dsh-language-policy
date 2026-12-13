@@ -51,6 +51,37 @@ install_bundle -> target: @xia-sc/dsh-language-policy  # 发布 npm 后
 
 本地目录安装时，`plugin_manager` 会把该绝对路径以 `link:` 形式写进 profile 的 `dependencies`，所以仓库目录不要移动或删除。安装会写 profile 的 `package.json`（`dependencies` + `dsh.profile.bundles`）并立即生效。**新开一个会话**即可验证；已存在的会话要等下一轮重新装配系统提示词。
 
+### 升级时可能仍装到旧版本
+
+2026-12-13 在 DSH 0.3.0-rc.1 上实测到过一次：npm 上 `latest` 已是 0.2.1，不指定版本的安装却仍装回 0.2.0，随后被判 `incompatible-version` 并回滚：
+
+```
+Progress: resolved 29, reused 1, downloaded 0, added 1, done
+dependencies:
++ @xia-sc/dsh-language-policy 0.2.0
+dsh: installation rejected: Plugin @xia-sc/dsh-language-policy@0.2.0 is incompatible with dsh 0.3.0-rc.1
+dsh: restored package.json, pnpm-lock.yaml, and node_modules.
+```
+
+问题不在 registry，也不在 DSH 取错版本：DSH 查到的 `latest` 只用于提示和兼容性校验，真正解析版本的是 pnpm，而 pnpm 的规则是**lockfile 里已有的版本仍满足 `package.json` 的 spec 就不升级**。所以只要 profile 里是范围 spec（`^0.2.0` 一类）且 lockfile 钉着旧版，`install` 就会从本机 store 复用它（日志里的 `downloaded 0` / `reused 1`）；spec 若是精确的 `0.2.0`，更只会装那一版。
+
+升级时显式给出目标版本即可绕开：
+
+```
+install_bundle -> target: @xia-sc/dsh-language-policy@0.2.1
+```
+
+仍解析到旧版时，先 `remove_bundle` 再按上面的方式安装。日志末尾的 `dsh: restored package.json, pnpm-lock.yaml, and node_modules.` 是校验失败后的整体回滚，不会留下半装状态。
+
+想确认某台机器钉的是哪一版：
+
+```powershell
+Select-String 'dsh-language-policy' "$env:USERPROFILE\.dsh\profiles\<profile>\package.json"
+Select-String -Path "$env:USERPROFILE\.dsh\profiles\<profile>\pnpm-lock.yaml" -Pattern 'dsh-language-policy' -Context 0,3
+```
+
+spec 带 `^` / `~` / `>=` 属于范围钉死，裸版本号属于精确钉死；两种都只能用显式版本升级。
+
 ## 配置
 
 ### 插件页的三个开关
