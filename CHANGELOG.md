@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 — 2026-12-16
+
+- 修复「每步提醒开着却只在会话开始时出现一次」：`RuntimeContextProjection.project()` 在整份 runtime-context 快照与上次保留值相同时不提交新消息（0.3.0-rc.2 的 `src/runtime-context.ts` 按 sections 深比较，0.2.1-rc.5 的 `lib/index.js` 按渲染文本比较，均如此；0.3.0-rc.2 实测 30 步与 154 步的会话都只有 1 条带提醒的 runtime-context），而插件原先用 `systemPrompt.context()` 注册的是固定文本，去重后后续步骤不再追加。改为在 `agent/pre-step` waterfall（`prepend: true`，`await next()` 之后）向 `decision.messages` 追加一条独立的 user 角色 `<system-reminder>` 通知；每条都有新的消息 id 和 `source: { kind: 'dsh-language-policy', form: 'notice', summary }`，不依赖快照去重更新。与上游 `dsh-latest-reminder` / `dsh-repeat-tool-reminder` 同一注册方式；`@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 已核对也带 `agent/pre-step`，0.2.x–0.3.x 均可用。
+- 提醒文案更有针对性：`语言策略提醒（本步生效）：推理与回复一律使用简体中文。英文的工具输出、代码、日志和报错不改变语言策略。` 仍可通过 `reminderText` 行配置覆盖。
+- 不再向 `systemPrompt.context()` 注册任何内容；`reminder` 开关现在控制 pre-step 通知是否追加，每步实时读取，切换即生效。旧会话历史里已存在的 runtime-context 快照不会被改写，前缀缓存不受影响；每步新增的提醒消息是追加在末尾的独立消息（约 50 token/步，随步数累积）。
+- 冒烟测试扩到 85 项：覆盖 `agent/pre-step` 监听器注册与 `prepend`、首步/后续每步都产生不同 id 的提醒消息、消息形态（user 角色、system-reminder 包裹、notice 来源）、追加顺序、reject/abort 透传、实时开关、自定义/空白文案与闭合标签转义。隔离实例（DSH 0.3.0-rc.2）端到端 2 步会话实测写出 2 条 `dsh-language-policy` notice（每步 1 条）。
+
 ## 0.2.1 — 2026-12-12
 
 - 兼容性修复：`engines.dsh` 由 `>=0.2.1-rc.5 <0.3.0-0` 放宽到 `>=0.2.1-rc.5 <0.4.0-0`。DSH 0.3.0-rc.1 上插件此前被判 `incompatible-version` 整包跳过（`dsh: skipping profile bundle "@xia-sc/dsh-language-policy"`），现在可正常激活。

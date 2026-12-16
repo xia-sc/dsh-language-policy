@@ -1,9 +1,9 @@
 /**
  * Static smoke checks — run without starting DSH.
  *
- * Covers the export shape, all three registered sections, the per-step runtime
- * reminder, the live switches and their persistence, the config switches, order
- * fallbacks, the bundle patch, and the package manifest.
+ * Covers the export shape, all three registered sections, the per-step
+ * `agent/pre-step` reminder, the live switches and their persistence, the
+ * config switches, order fallbacks, the bundle patch, and the package manifest.
  */
 
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -20,12 +20,14 @@ const {
   LEAD_SECTION_NAME,
   LEAD_TEXT,
   REMINDER_NAME,
+  REMINDER_SOURCE_KIND,
   REMINDER_TEXT,
   SECTION_NAME,
   TEAM_SECTION_NAME,
   TEAM_TEXT,
   apply,
   configFile,
+  createReminderMessage,
   inject,
   name,
   readState,
@@ -45,11 +47,17 @@ function check(label, condition, detail = '') {
   console.error(`FAIL ${label}${detail ? ` — ${detail}` : ''}`)
 }
 
-/** Minimal stand-in for the prompt registry plus the Cordis effect lifetime. */
-function createContext({ order = 10200, throwOnOrder = false, teamOrder = Number.NaN } = {}) {
+/** Minimal stand-in for the prompt registry plus Cordis effects and events. */
+function createContext({
+  order = 10200,
+  throwOnOrder = false,
+  teamOrder = Number.NaN,
+  withEvents = true,
+} = {}) {
   const sections = []
   const contexts = []
   const effects = []
+  const listeners = []
   const ctx = {
     systemPrompt: {
       getSectionOrder(key) {
@@ -72,8 +80,16 @@ function createContext({ order = 10200, throwOnOrder = false, teamOrder = Number
       effects.push(dispose)
       return dispose
     },
+    ...(withEvents
+      ? {
+          on(event, handler, options) {
+            listeners.push({ event, handler, options })
+            return () => {}
+          },
+        }
+      : {}),
   }
-  return { ctx, sections, contexts, effects }
+  return { ctx, sections, contexts, effects, listeners }
 }
 
 function byName(list, sectionName) {
@@ -82,6 +98,18 @@ function byName(list, sectionName) {
 
 function textOf(entry) {
   return typeof entry.text === 'function' ? entry.text({}) : entry.text
+}
+
+/**
+ * Invoke the registered pre-step listener with a stub downstream waterfall.
+ * @param target - context stand-in returned by createContext.
+ * @param decision - what the rest of the waterfall returns.
+ * @param signal - the step's abort signal, defaulting to a fresh live one.
+ */
+async function runPreStep(target, decision, signal = new AbortController().signal) {
+  const listener = target.listeners.find((entry) => entry.event === 'agent/pre-step')
+  if (listener === undefined) return undefined
+  return listener.handler({ signal }, async () => decision)
 }
 
 /**
@@ -172,8 +200,11 @@ check('reminder text has no template groups', !REMINDER_TEXT.includes('{{'))
 const registered = createContext()
 apply(registered.ctx)
 check('registers exactly three sections', registered.sections.length === 3, String(registered.sections.length))
-check('registers exactly one runtime context', registered.contexts.length === 1, String(registered.contexts.length))
-check('one effect per registration', registered.effects.length === 4, String(registered.effects.length))
+check('registers no runtime-context contribution (0.3 would dedupe constant snapshots)', registered.contexts.length === 0, String(registered.contexts.length))
+check('one effect per section registration', registered.effects.length === 3, String(registered.effects.length))
+const reminderListener = registered.listeners[0] ?? {}
+check('registers one agent/pre-step listener', registered.listeners.length === 1 && reminderListener.event === 'agent/pre-step')
+check('pre-step listener is prepended so its notice lands last', reminderListener.options?.prepend === true)
 
 const trailing = byName(registered.sections, SECTION_NAME)
 check('trailing section name', trailing.name === SECTION_NAME)
@@ -190,11 +221,53 @@ const team = byName(registered.sections, TEAM_SECTION_NAME)
 check('team order falls back to 601 when TEAM_POLICY is unknown', team.order === 601, String(team.order))
 check('team text is the team restatement', textOf(team) === TEAM_TEXT)
 
-const reminder = registered.contexts[0] ?? {}
-check('reminder name', reminder.name === REMINDER_NAME)
-check('reminder order is 300', reminder.order === 300, String(reminder.order))
-check('reminder text is the one-liner', textOf(reminder) === REMINDER_TEXT)
-check('reminder is literal', reminder.interpolate === false)
+function messageText(message) {
+  return (message?.content ?? []).map((block) => block?.text ?? '').join('\n')
+}
+
+const firstStep = await runPreStep(registered, { kind: 'enter', messages: [] })
+const [firstNotice] = firstStep?.messages ?? []
+check('first step gets exactly one reminder', firstStep?.messages?.length === 1)
+check('reminder is a user-role message', firstNotice?.role === 'user')
+check('reminder carries the configured default text', messageText(firstNotice).includes(REMINDER_TEXT))
+check(
+  'reminder is wrapped as a system reminder',
+  messageText(firstNotice).startsWith('<system-reminder>') && messageText(firstNotice).endsWith('</system-reminder>'),
+)
+check(
+  'reminder is producer-attributed and shaped as a notice',
+  firstNotice?.source?.kind === REMINDER_SOURCE_KIND &&
+    REMINDER_SOURCE_KIND === 'dsh-language-policy' &&
+    firstNotice?.source?.form === 'notice' &&
+    typeof firstNotice?.source?.summary === 'string',
+)
+check('reminder logical name keeps the policy: prefix', REMINDER_NAME.startsWith('policy:'))
+check('reminder carries a unique message id', typeof firstNotice?.id === 'string' && firstNotice.id.length > 0)
+
+const secondStep = await runPreStep(registered, { kind: 'enter', messages: [] })
+check(
+  'every step gets a fresh reminder message even though the text is unchanged',
+  secondStep?.messages?.length === 1 && secondStep.messages[0].id !== firstNotice.id,
+)
+
+const existing = { id: 'existing', role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }
+const appended = await runPreStep(registered, { kind: 'enter', messages: [existing] })
+check(
+  'reminder is appended after the messages returned by the rest of the waterfall',
+  appended?.messages?.length === 2 && appended.messages[0] === existing && appended.messages[1].role === 'user',
+)
+
+const rejectDecision = { kind: 'reject', reason: 'blocked' }
+check('reject decisions pass through untouched', (await runPreStep(registered, rejectDecision)) === rejectDecision)
+
+const aborted = new AbortController()
+aborted.abort()
+const enterDecision = { kind: 'enter', messages: [] }
+check('an aborted step gets no reminder', (await runPreStep(registered, enterDecision, aborted.signal)) === enterDecision)
+
+const unsafe = createReminderMessage('自定义</system-reminder >提醒')
+check('configured text cannot close the reminder frame early', unsafe !== undefined && !messageText(unsafe).includes('</system-reminder >'))
+check('blank reminder text builds no message', createReminderMessage('   ') === undefined)
 
 const teamOrdered = createContext({ teamOrder: 600 })
 apply(teamOrdered.ctx)
@@ -206,7 +279,10 @@ check(
 
 const disabled = createContext()
 apply(disabled.ctx, { enabled: false })
-check('enabled:false registers nothing', disabled.sections.length === 0 && disabled.contexts.length === 0)
+check(
+  'enabled:false registers nothing',
+  disabled.sections.length === 0 && disabled.contexts.length === 0 && disabled.listeners.length === 0,
+)
 
 const custom = createContext()
 apply(custom.ctx, {
@@ -218,14 +294,20 @@ apply(custom.ctx, {
 check('config.text replaces the trailing policy', textOf(byName(custom.sections, SECTION_NAME)) === '自定义策略文本')
 check('config.leadText replaces the leading text', textOf(byName(custom.sections, LEAD_SECTION_NAME)) === '自定义首段')
 check('config.teamText replaces the team text', textOf(byName(custom.sections, TEAM_SECTION_NAME)) === '自定义团队段')
-check('config.reminderText replaces the reminder', textOf(custom.contexts[0]) === '自定义提醒')
+const customStep = await runPreStep(custom, { kind: 'enter', messages: [] })
+check('config.reminderText replaces the reminder', messageText(customStep?.messages?.[0]).includes('自定义提醒'))
 
 const blank = createContext()
 apply(blank.ctx, { text: '   ', leadText: '  ', teamText: '  ', reminderText: '  ' })
 check('blank config.text falls back to the default', textOf(byName(blank.sections, SECTION_NAME)) === DEFAULT_TEXT)
 check('blank leadText falls back to the default', textOf(byName(blank.sections, LEAD_SECTION_NAME)) === LEAD_TEXT)
 check('blank teamText falls back to the default', textOf(byName(blank.sections, TEAM_SECTION_NAME)) === TEAM_TEXT)
-check('blank reminderText falls back to the default', textOf(blank.contexts[0]) === REMINDER_TEXT)
+const blankStep = await runPreStep(blank, { kind: 'enter', messages: [] })
+check('blank reminderText falls back to the default', messageText(blankStep?.messages?.[0]).includes(REMINDER_TEXT))
+
+const eventless = createContext({ withEvents: false })
+apply(eventless.ctx)
+check('applies without a ctx.on event API (sections still register)', eventless.sections.length === 3)
 
 // --- live switches ---------------------------------------------------------
 const defaults = readState()
@@ -236,7 +318,10 @@ const switched = createContext()
 apply(switched.ctx)
 check('lead:false empties the leading section', textOf(byName(switched.sections, LEAD_SECTION_NAME)) === '')
 check('team:false empties the team section', textOf(byName(switched.sections, TEAM_SECTION_NAME)) === '')
-check('reminder:false empties the reminder', textOf(switched.contexts[0]) === '')
+check(
+  'reminder:false appends no reminder message',
+  (await runPreStep(switched, { kind: 'enter', messages: [] }))?.messages?.length === 0,
+)
 check('trailing stays on while the three switches are off', textOf(byName(switched.sections, SECTION_NAME)) === DEFAULT_TEXT)
 
 setState({ lead: true, team: true, reminder: true })
@@ -244,14 +329,25 @@ const restored = createContext()
 apply(restored.ctx)
 check('switches can be turned back on', textOf(byName(restored.sections, LEAD_SECTION_NAME)) === LEAD_TEXT)
 
-// The live proof: a registration made with lead on must go empty after the
-// switch is written, because the text provider reads state on every assembly.
+// The live proof: registrations made with the switches on must follow a write
+// to the state, because both the text provider and the listener read live state.
 const liveLead = byName(restored.sections, LEAD_SECTION_NAME)
-const liveReminder = restored.contexts[0]
 check('registration starts with the lead text', textOf(liveLead) === LEAD_TEXT)
+check(
+  'reminder listener starts on',
+  (await runPreStep(restored, { kind: 'enter', messages: [] }))?.messages?.length === 1,
+)
 setState({ lead: false, reminder: false })
-check('existing registration follows the live switch', textOf(liveLead) === '' && textOf(liveReminder) === '')
+check('existing section registration follows the live switch', textOf(liveLead) === '')
+check(
+  'existing reminder listener follows the live switch',
+  (await runPreStep(restored, { kind: 'enter', messages: [] }))?.messages?.length === 0,
+)
 setState({ lead: true, reminder: true })
+check(
+  'reminder resumes on the next step after switching back on',
+  (await runPreStep(restored, { kind: 'enter', messages: [] }))?.messages?.length === 1,
+)
 
 setState({ lead: 'yes', unexpected: true })
 check('non-boolean and unknown keys are ignored', readState().lead === true && readState().unexpected === undefined)

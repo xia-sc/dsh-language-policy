@@ -23,22 +23,29 @@
 
 ## 工作原理
 
-插件在 `apply()` 里向 `ctx.systemPrompt` 注册三处 section 和一条每步 runtime context，形成首、中、尾加动态提醒的四层覆盖：
+插件在 `apply()` 里向 `ctx.systemPrompt` 注册三处 section，并在 `agent/pre-step` 上挂一个监听器，形成首、中、尾加每步提醒的四层覆盖：
 
-| 位置 | name | order | 作用 |
+| 位置 | 名称 | 注册方式 | 作用 |
 |---|---|---|---|
-| 首 | `policy:response-language-lead` | `1` | 紧跟 persona 之后，模型最先读到中文约束 |
-| 中 | `policy:response-language-team` | `TEAM_POLICY + 1`（回退 `601`） | 紧跟 `team:policy`，补上团队段缺失的语言规则 |
-| 尾 | `policy:response-language` | `getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') + 1`（回退 `10201`） | 系统提示词最后一段 |
-| 每步 | `policy:response-language-check`（runtime context） | `300` | 一行提醒，作为末尾 user 消息随每一步刷新 |
+| 首 | `policy:response-language-lead` | section，order `1` | 紧跟 persona 之后，模型最先读到中文约束 |
+| 中 | `policy:response-language-team` | section，order `TEAM_POLICY + 1`（回退 `601`） | 紧跟 `team:policy`，补上团队段缺失的语言规则 |
+| 尾 | `policy:response-language` | section，order `getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') + 1`（回退 `10201`） | 系统提示词最后一段 |
+| 每步 | `policy:response-language-check` | `agent/pre-step` 监听器（`prepend: true`，`await next()` 后追加） | 每步在 `decision.messages` 末尾追加一条 user 角色 `<system-reminder>` 通知 |
 
-四处都是 `interpolate: false` 的字面文本。选择「运行时插件」而不是「patch 里覆盖 `system-prompt` 的 config」的原因：后者要复述 `personaPrefix`，相当于把上游文案复制一份，上游一改就会被旧副本盖回去；本插件只追加，上游怎么改都不受影响。
+三处 section 都是 `interpolate: false` 的字面文本。选择「运行时插件」而不是「patch 里覆盖 `system-prompt` 的 config」的原因：后者要复述 `personaPrefix`，相当于把上游文案复制一份，上游一改就会被旧副本盖回去；本插件只追加，上游怎么改都不受影响。
+
+### 为什么每步提醒不走 runtime context
+
+0.2.1 的每步提醒注册为 `ctx.systemPrompt.context({ name: 'policy:response-language-check', order: 300, ... })`。`RuntimeContextProjection.project()` 在整份 runtime-context 快照与上次保留的值相等时不会提交新消息：0.2.1-rc.5 的 `lib/index.js` 按 `retained.text` 去重，0.3.0-rc.2 的 `src/runtime-context.ts` 按 `deepEqualJson(previous, sections)` 去重。固定文本的提醒因此只在会话第一步（或其它 runtime 事实恰好变化时）写入一次，后续步骤不再追加——2026-12-16 实测：30 步的当前会话与 154 步的 cc-studio 会话都各只有 1 条 `runtime-context` 消息，里面带着这段提醒。
+
+现在改走 `agent/pre-step`：`prepend: true` 让监听器包在 waterfall 最外层，等 `next()` 把用户输入、runtime-context 快照等消息准备好之后，再把提醒追加到 `decision.messages` 末尾。消息形态与上游 `createUserMessage` 一致：`role: 'user'`、新随机 `id`、`content: [{ type: 'text', text: '<system-reminder>…</system-reminder>' }]`、`source: { kind: 'dsh-language-policy', form: 'notice', summary: '每步语言策略提醒' }`。它不经过 runtime-context 去重，每步都是一条新消息，紧邻本次生成；上游 `dsh-latest-reminder` 与 `dsh-repeat-tool-reminder` 用的也是同一事件与同样的 `notice` 来源形态。已核对 `@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 的 `lib/index.js` 同样派发 `agent/pre-step` 并把非 runtime-context 的 `decision.messages` 追加进历史，因此 0.2.x 与 0.3.x 都可用。
 
 ### 缓存影响
 
 - 三处 section 是静态文本：安装或改文本时让每个活跃会话发生**一次**全前缀 miss，之后稳定命中。
-- 每步的 runtime context 是**追加**在请求末尾的新 user 消息，不改写历史，所以前缀缓存继续命中；代价是每步约 30 token 的未命中输入，并随步数线性累积。
-- 不要在配置里放时间戳、步数或随机值：那会让每次装配都 miss。
+- 每步提醒是**追加**在请求末尾的新 user 消息，不改写历史，所以前缀缓存继续命中；代价是每步约 50 token 的未命中输入，并随步数线性累积（提醒消息本身留在历史里，150 步约多 7.5K token）。
+- 关闭 `reminder` 开关后从下一步起不再追加新提醒（已追加的旧提醒仍留在历史里，直到压缩）；开关状态每步实时读取，不需要重载插件。
+- 不要在 section 文本里放时间戳、步数或随机值：那会让每次装配都 miss。每步提醒的随机 `id` 只属于提醒消息自身，不影响系统提示词段。
 
 ## 安装
 
@@ -92,9 +99,9 @@ spec 带 `^` / `~` / `>=` 属于范围钉死，裸版本号属于精确钉死；
 |---|---|
 | 首段（persona 之后） | 不再在系统提示词最前面重复中文约束 |
 | 团队段（team:policy 之后） | 不再覆盖 Agent Teams 的团队段 |
-| 每步提醒（runtime context） | 不再每步追加一行提醒 |
+| 每步提醒（agent/pre-step 通知） | 从下一步起不再追加提醒消息 |
 
-切换**下一步装配就生效**，不重载插件；状态写在 `$DSH_HOME/dsh-language-policy/config.json`。代价是切换那一步的系统提示词变一次，触发一次全前缀缓存 miss，之后恢复命中。
+三个开关都在下一步生效，不重载插件；状态写在 `$DSH_HOME/dsh-language-policy/config.json`。`lead` / `team` 影响系统提示词 section，切换那一步系统提示词变一次，触发一次全前缀缓存 miss，之后恢复命中；`reminder` 只决定下一步是否追加提醒消息，不触碰系统提示词与历史前缀，没有这次 miss。
 
 ### 行配置（`cordis.patch.yml`）
 
@@ -106,7 +113,7 @@ spec 带 `^` / `~` / `>=` 属于范围钉死，裸版本号属于精确钉死；
 | `text` | `DEFAULT_TEXT` | 覆盖尾部策略文本 |
 | `lead` | `true` | 首段初值 |
 | `team` | `true` | 团队段初值 |
-| `reminder` | `true` | 每步提醒初值 |
+| `reminder` | `true` | 每步提醒初值（是否在每步追加通知） |
 | `leadText` / `teamText` / `reminderText` | 内置 | 分别覆盖首段、团队段、提醒文本 |
 
 要临时关掉，在 profile 的 bundle 行上加 config（`cordis.patch.yml` 里的注释有示例）：
@@ -127,7 +134,7 @@ node --check index.js
 node test/smoke.mjs
 ```
 
-`test/smoke.mjs` 断言：三个导出形态、默认文本关键字、section 名/order/`interpolate`、`enabled` 与 `text` 开关、order 回退、patch 只 `insert` 不 `override`、manifest 的 locale/icon 资源，以及 `engines.dsh` 是否接受当前 DSH 版本。
+`test/smoke.mjs` 断言：三个导出形态、默认文本关键字、section 名/order/`interpolate`、`enabled` 与 `text` 开关、order 回退、`agent/pre-step` 监听器已注册且为 `prepend`、每步返回的都是带新 id 的独立 `notice` 消息（追加在其它消息之后，`reject`/中止时透传）、提醒开关与文案的实时切换、patch 只 `insert` 不 `override`、manifest 的 locale/icon 资源，以及 `engines.dsh` 是否接受当前 DSH 版本。
 
 ### 提示词落地检查
 
@@ -188,6 +195,21 @@ console.log({
 
 同一轮里另外三项也在场：每步 runtime context 的「语言策略提醒」；未带凭据 `GET /dsh-language-policy/config` 返回 401（路由已注册且要求鉴权，未注册的路径会落到 SPA 回退而不是 401）；插件页 `plugins.bundle.config` 上 `@xia-sc/dsh-language-policy` 的占用项为 active。`list_bundles` 中该 bundle 不再报 `incompatible-version`，行 `dsh-language-policy` 已挂载。
 
+### 验证记录（2026-12-16，DSH desktop 0.3.0-rc.2）
+
+0.2.1 的「每步提醒」在该版本上实际只在会话开始时送达一次。会话日志（解压 `session.v4.jsonl.zstd` 后统计 `user/message`）：
+
+| 会话 | 步数 | `runtime-context` 消息数 | 含「语言策略提醒」 |
+|---|---|---|---|
+| 当前会话 `session-9061000a-a1f0-440a-b6b0-f0bd37b117a8` | 30 | 1（seq 12） | 1 |
+| cc-studio 会话 `session-ade434dd-f8f1-478a-9177-6192b0f58071` | 154 | 1（seq 16） | 1 |
+
+源码根因：`@deepseek-ai/dsh-agent-loop/src/runtime-context.ts` 的 `RuntimeContextProjection.project()` 在 `previous !== undefined && deepEqualJson(previous, sections)` 时返回 `undefined`；固定文本的 `systemPrompt.context()` 项去重后不再生成新快照，而 `agent/pre-step` 返回的普通 `decision.messages` 会在每个 step 被追加（`agent.ts` 的 `step()`，`decision.messages` 循环）。
+
+0.2.2 改为 `agent/pre-step` 通知后，冒烟测试 85 项通过（`node test/smoke.mjs`）：同一会话相邻两次 pre-step 调用各得到一条新 id 的 `dsh-language-policy` notice 消息，文本为默认提醒；关闭 `reminder` 后返回的消息数不变（不追加），重新开启后恢复。
+
+隔离实例端到端实测（`dsh_web_isolated_login(install: link:…)`，DSH desktop 0.3.0-rc.2，不触碰现有 GUI）：发一条「用 pwsh 运行 `Write-Output ok` 并汇报」的消息，模型跑满 2 步（工具调用 + 最终回复）。该会话日志共 33 条记录，其中 `user/message` 有 **2 条** `source.kind = dsh-language-policy`、`form = notice`、`summary = 每步语言策略提醒`（seq 11 / 27，每条 88 字符），`step/start` 也是 2 次；`runtime-context` 仍只有初始的 1 条，且不再携带语言提醒。证明提醒在 0.3.0-rc.2 上确实逐 step 追加，且不靠 runtime-context 快照。
+
 ### 效果对照（A/B）：实测结果
 
 2026-11-04 在本机 desktop 0.2.1-rc.5 上做了 2 组 × 3 样本对照。按需求把原计划的「方案 A」换成「只靠 AGENTS.md」，两组唯一差异是系统提示词里那 189 字符的策略段（6121 − 5932），题目、模型、AGENTS.md 基线、宿主全部相同：
@@ -210,6 +232,8 @@ console.log({
 
 结论：reasoning 语言跟 **user 消息的语言与任务类型**走，system 里的中文约束（无论放在首、中、尾还是每步提醒）都不足以翻转它。可见输出保持中文这一点是有效的；内部推理的英文漂移需要请求级手段，不在本插件能力范围内。同一批次里，静态 section 变化让当前会话发生一次全前缀 miss（`inputTokens 174041 / cacheReadTokens 0`），下一轮恢复命中（`1601 / 173952`）；每步提醒追加在末尾，多步子会话 step 2/3 仍命中（`cacheReadTokens 23680 / 24320`）。
 
+> 0.2.2 的修复只保证提醒消息**真的每步送达**（旧实现被 runtime-context 去重，固定提醒最多在快照变化时出现一次）；上面 2026-11-24 的微实验是在旧实现下跑的，不能视作「每步送达后仍无效」的证据。不过 reasoning 语言仍主要由模型与 user 任务决定，每步提醒能否稳定压住思考语言需要实测观察，不承诺 100%。
+
 ## 兼容性
 
 | DSH 版本 | 状态 | 说明 |
@@ -218,15 +242,16 @@ console.log({
 | 0.2.2-rc.1 | ✅ 已实测 | 2026-11-05 验证：插件行 `enabled: true` / `fiberPhase: active`；新会话系统提示词 8012 字符、含策略段且 persona 与 AGENTS.md 均在；`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200，`order = 10201` 依旧落在提示词末尾；`section()` / `getSectionOrder()` 的实现与 0.2.1-rc.5 逐行一致 |
 | 0.2.3-alpha.2 | ✅ 已实测 | 2026-11-23 验证：desktop profile 已加载插件行；当前会话 `system/message` 共 24 个 section，末位为 `policy:response-language`（order 10201、state active、contentIndex 23），策略文本在场；`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200，`section()` / `getSectionOrder()` / `ctx.effect()` 签名未变。v0.2.2-rc.1 → v0.2.3-alpha.1 的 75 条破坏项里只有 2 条与本插件表面相交（章节化 `system/message`、Loader 条目校验），都不需要改运行时代码 |
 | 0.3.0-rc.1 | ✅ 已实测 | 2026-12-12 验证：修复只改 `engines.dsh`（`<0.3.0-0` → `<0.4.0-0`），运行时代码一行未动。逐行核对 0.3.0-rc.1 的 `@deepseek-ai/dsh-system-prompt`（`section()` / `getSectionOrder()` / `context()`，只新增可选 `required`）、`@deepseek-ai/dsh-host-webserver`（`register({ kind, path, handler, auth })` 与 `'required'` 策略）、Client 模板的 `__ModuleLoader__` 形态与 `plugins.bundle.config` 槽位，均未变；v0.2.3-alpha.2 → v0.3.0-rc.1 的升级指引没有一条命中本插件的表面 |
+| 0.3.0-rc.2 | ✅ 已实测（0.2.2） | 2026-12-16：核对安装包 `dsh-agent-loop/src/runtime-context.ts`（快照去重）、`src/agent.ts`（`step()` 对 `decision.messages` 的提交）与 `dsh-agent/src/runtime-types.ts`（`agent/pre-step` 的 `{ agent, messages, turn, step, signal, modelSelection }` 负载和 `next`）。0.2.2 改用 `agent/pre-step` 追加每条 notice；冒烟测试 85 项通过；隔离实例 2 步会话写出 2 条逐 step notice（见上一节） |
 
-插件依赖的 API 只有三样：`ctx.systemPrompt.section()`、`getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX')`、`ctx.effect()`；不 import 任何 DSH 包，因此不受 cordis 小版本升级影响（0.2.3-alpha.2 带的是 cordis 4.2.0-alpha.1，0.3.0-rc.1 下三者签名仍未变）。`engines.dsh` 声明为 `>=0.2.1-rc.5 <0.4.0-0`，覆盖 0.2.x 与 0.3.x；DSH 按含预发布的方式匹配，`0.2.3-alpha.2` 与 `0.3.0-rc.1` 均实测通过。0.3.0-rc.1 原本被 `<0.3.0-0` 挡在门外（`incompatible-version`），抬到 `<0.4.0-0` 即可，不需要版本豁免。
+插件依赖的 API 只有：`ctx.systemPrompt.section()`、`getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX')`、`ctx.effect()`、`ctx.on('agent/pre-step', handler, { prepend: true })`，以及 `dsh-language-policy` client 用到的 `webServer.register()`；不 import 任何 DSH 包，因此不受 cordis 小版本升级影响。`agent/pre-step` 在 `@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 的 `lib/index.js` 中已存在（本次核对），0.2.x 与 0.3.x 都能收到事件。`engines.dsh` 声明为 `>=0.2.1-rc.5 <0.4.0-0`，覆盖 0.2.x 与 0.3.x；DSH 按含预发布的方式匹配，`0.2.3-alpha.2`、`0.3.0-rc.1`、`0.3.0-rc.2` 均通过范围检查。0.3.0-rc.1 原本被 `<0.3.0-0` 挡在门外（`incompatible-version`），抬到 `<0.4.0-0` 即可，不需要版本豁免。
 
-已知例外（与版本无关）：`minimal` preset 的 persona 使用 `complete: true`，会整体覆盖系统提示词，本插件段在该 preset 下不生效；`standard` / `ptc` / `cordis` / `cc` 都是拼装式，正常生效。
+已知例外（与版本无关）：`minimal` preset 的 persona 使用 `complete: true`，会整体覆盖系统提示词，本插件的三处 section 在该 preset 下不生效；每步 `agent/pre-step` 通知不受影响，仍会追加。`standard` / `ptc` / `cordis` / `cc` 都是拼装式，三处 section 正常生效。
 
 ## 边界
 
-- **不承诺 100% 中文思考**：长推理仍可能漂移，提示词只能提高概率；实测 reasoning 语言主要由 user 消息与任务类型决定，system 层的位置和重复不是杠杆。
-- **每步提醒有累计成本**：约 30 token/步，长会话里会随步数增长，可用 `reminder: false` 关掉。
+- **不承诺 100% 中文思考**：长推理仍可能漂移，提示词只能提高概率；实测 reasoning 语言主要由 user 消息与任务类型决定，system 层的位置和重复不是杠杆。0.2.2 修复的只是「提醒每步没送达」这个机制问题，不代表思考语言一定被翻转。
+- **每步提醒有累计成本**：约 50 token/步，长会话里会随步数增长（每条提醒都会留在历史中），可用 `reminder: false` 关掉。
 - 压缩摘要的英文指令硬编码在上游（`compaction-basic` 的 summarizer），插件改不了。
 - `locale: zh` 只影响界面，不影响模型提示词；本插件补的就是这一块。
 

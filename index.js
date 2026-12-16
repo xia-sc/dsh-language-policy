@@ -11,9 +11,18 @@
  * 3. `policy:response-language-team` — right after `team:policy`, because Team
  *    members get that section on every team step and it carries no language
  *    rule of its own.
- * 4. `policy:response-language-check` — a one-line runtime context refreshed on
- *    every step; it enters the request as a trailing user message, hit by the
- *    prefix cache because it is appended, never rewritten in place.
+ * 4. `policy:response-language-check` — a one-line user-role notice appended to
+ *    every model step through the `agent/pre-step` waterfall. It enters the
+ *    request at the tail, so it is an ordinary cache miss in the appended
+ *    suffix and never rewrites the cached prefix.
+ *
+ * Why not `systemPrompt.context()`: since DSH 0.3 the runtime-context snapshot
+ * is committed only when its sections differ from the retained snapshot
+ * (`RuntimeContextProjection.project`). A constant reminder registered through
+ * `context()` therefore lands once at session start and is never re-emitted on
+ * later steps. `agent/pre-step` runs on every step and returns fresh messages
+ * that the loop appends to history, which is the same mechanism upstream's
+ * `dsh-latest-reminder` uses.
  *
  * The three switches (lead / team / reminder) are live: each registration reads
  * the current state on every assembly, so toggling one in the plugin page takes
@@ -21,10 +30,11 @@
  * `$DSH_HOME/dsh-language-policy/config.json` and served to the browser half by
  * one authenticated JSON route.
  *
- * Zero dependencies: only the `systemPrompt` and optional `webServer` services
- * and the Cordis `ctx.effect` lifetime.
+ * Zero dependencies: only the `systemPrompt` service, Cordis event listeners,
+ * the optional `webServer` service, and the Cordis `ctx.effect` lifetime.
  */
 
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -44,8 +54,11 @@ export const LEAD_SECTION_NAME = 'policy:response-language-lead'
 /** Section placed right after the Team policy, so teammates carry the rule too. */
 export const TEAM_SECTION_NAME = 'policy:response-language-team'
 
-/** Runtime context name refreshed on every step. */
+/** Stable logical name of the per-step reminder. */
 export const REMINDER_NAME = 'policy:response-language-check'
+
+/** Producer kind recorded on each per-step reminder message in the session log. */
+export const REMINDER_SOURCE_KIND = 'dsh-language-policy'
 
 /** JSON route the browser half reads and writes. */
 export const ROUTE_PATH = '/dsh-language-policy/config'
@@ -76,8 +89,8 @@ export const LEAD_TEXT = `## 语言策略（最高优先级）
 export const TEAM_TEXT = `## 团队协作语言策略
 Agent Teams 中 Lead 与所有 teammate 的推理、回复与任务记录一律使用简体中文。`
 
-/** One-line reminder refreshed into runtime context on every step. */
-export const REMINDER_TEXT = `语言策略提醒：推理与回复一律使用简体中文。`
+/** One-line reminder appended to history at the start of every model step. */
+export const REMINDER_TEXT = `语言策略提醒（本步生效）：推理与回复一律使用简体中文。英文的工具输出、代码、日志和报错不改变语言策略。`
 
 /** Order used when the registry cannot resolve the persona-suffix placement. */
 const FALLBACK_ORDER = 10201
@@ -87,9 +100,6 @@ const LEAD_ORDER = 1
 
 /** Fallback order used when `TEAM_POLICY` is not a known placement key. */
 const TEAM_FALLBACK_ORDER = 601
-
-/** Order used for the per-step runtime context. */
-const REMINDER_ORDER = 300
 
 /** Live state shared by every registered provider and the browser route. */
 let current = { ...DEFAULTS }
@@ -221,6 +231,58 @@ function registerSection(ctx, sectionName, order, text) {
   }
 }
 
+/**
+ * Build the user-role notice appended to one model step. The shape mirrors
+ * upstream `createUserMessage({ content, source: { kind, form: 'notice', ... } })`:
+ * a fresh message id, one text block, and a producer-attributed notice source.
+ * @param text - reminder prose from the live config.
+ * @returns the message, or undefined when the text is blank.
+ */
+export function createReminderMessage(text = REMINDER_TEXT) {
+  const body = String(text ?? '').trim()
+  if (body.length === 0) return undefined
+  // The configured text is opaque; never let it close the reminder frame early.
+  const safe = body.replace(/<\/system-reminder\s*>/gi, (tag) => `<\\${tag.slice(1)}`)
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: `<system-reminder>\n${safe}\n</system-reminder>` }],
+    source: { kind: REMINDER_SOURCE_KIND, form: 'notice', summary: '每步语言策略提醒' },
+  }
+}
+
+/**
+ * Register the per-step reminder. `prepend: true` lets this listener await the
+ * rest of the pre-step waterfall first and then append its notice after every
+ * existing message (including a runtime-context snapshot when one is emitted).
+ * It runs for each agent scope, so teammates and subagents receive it too.
+ * The switch is read on every step, so toggling it is live.
+ * @param ctx - plugin context; the listener is disposed with it.
+ * @param text - reminder prose from the row config.
+ */
+function registerStepReminder(ctx, text) {
+  if (typeof ctx.on !== 'function') return
+  try {
+    ctx.on(
+      'agent/pre-step',
+      async (payload, next) => {
+        const decision = await next()
+        if (decision?.kind !== 'enter') return decision
+        if (!Array.isArray(decision.messages)) return decision
+        if (!current.reminder) return decision
+        if (payload?.signal?.aborted) return decision
+        const message = createReminderMessage(text)
+        if (message === undefined) return decision
+        return { ...decision, messages: [...decision.messages, message] }
+      },
+      { prepend: true },
+    )
+  } catch (error) {
+    // Guidance is best-effort: a registration failure must not stop the profile from booting.
+    console.warn('[dsh-language-policy] per-step reminder registration failed:', error)
+  }
+}
+
 /** Write one JSON response. */
 function sendJson(response, status, payload) {
   const body = JSON.stringify(payload)
@@ -328,20 +390,7 @@ export function apply(ctx, config = {}) {
   registerSection(ctx, TEAM_SECTION_NAME, resolveTeamOrder(ctx.systemPrompt), () =>
     current.team ? teamText : '',
   )
-  try {
-    ctx.effect(
-      () =>
-        ctx.systemPrompt.context({
-          name: REMINDER_NAME,
-          order: REMINDER_ORDER,
-          interpolate: false,
-          text: () => (current.reminder ? reminderText : ''),
-        }),
-      'dsh-language-policy.reminder()',
-    )
-  } catch (error) {
-    console.warn('[dsh-language-policy] runtime reminder registration failed:', error)
-  }
+  registerStepReminder(ctx, reminderText)
 
   registerRoute(ctx)
 }
