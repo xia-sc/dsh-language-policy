@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3 — 2026-12-24
+
+- 兼容性修复：`engines.dsh` 从 `>=0.2.1-rc.5 <0.4.0-0` 放宽到 `>=0.2.1-rc.5 <0.5.0-0`，允许 DSH 0.4.x。当前 0.4.0-alpha.1 上安装旧 0.2.2 时会被 `incompatible-version` 拒绝，0.2.3 可正常安装；运行时源码未改。
+- 逐项核对 DSH 0.4.0-alpha.1 的实际源码：`systemPrompt.section()` / `getSectionOrder()` 签名未变（`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200、`TEAM_POLICY` 仍为 600）；`agent/pre-step` 仍返回 `{ kind: 'enter', messages }`，监听器使用 `{ prepend: true }` 对象选项符合 0.4 的 `EventOptions` 变更；`webServer.register({ kind: 'exact', path, handler, auth })`、`__ModuleLoader__.load`、`plugins.bundle.config`、`locale.register()` / `bind()` 均保持原用法。
+- 隔离 Web profile 实测通过（DSH 0.4.0-alpha.1）：安装本地 `0.2.3` 后插件页出现“语言策略”且组件“运行中”；三个开关可读写并持久化到 `$DSH_HOME/dsh-language-policy/config.json`；未鉴权 config 路由返回 401；浏览器控制台无错误。临时验证插件调用真实 `ctx.systemPrompt.assemble({})`，得到 `policy:response-language-lead` order 1、`policy:response-language-team` order 601、`policy:response-language` order 10201 三处 `interpolate: false` 中文 section；运行中的 `agent/pre-step` 监听器（prepend）返回一条 `dsh-language-policy` user `notice`，带新 id 与 `<system-reminder>` 包裹。隔离 profile 没有模型凭据，未发真实模型请求。
+- 冒烟测试扩到 89 项：版本范围断言改为接受 `0.4.0-alpha.1`、`0.4.0-rc.1`、`0.4.0`，拒绝 `0.5.0-0` / `0.5.0`。
+
 ## 0.2.2 — 2026-12-16
 
 - 修复「每步提醒开着却只在会话开始时出现一次」：`RuntimeContextProjection.project()` 在整份 runtime-context 快照与上次保留值相同时不提交新消息（0.3.0-rc.2 的 `src/runtime-context.ts` 按 sections 深比较，0.2.1-rc.5 的 `lib/index.js` 按渲染文本比较，均如此；0.3.0-rc.2 实测 30 步与 154 步的会话都只有 1 条带提醒的 runtime-context），而插件原先用 `systemPrompt.context()` 注册的是固定文本，去重后后续步骤不再追加。改为在 `agent/pre-step` waterfall（`prepend: true`，`await next()` 之后）向 `decision.messages` 追加一条独立的 user 角色 `<system-reminder>` 通知；每条都有新的消息 id 和 `source: { kind: 'dsh-language-policy', form: 'notice', summary }`，不依赖快照去重更新。与上游 `dsh-latest-reminder` / `dsh-repeat-tool-reminder` 同一注册方式；`@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 已核对也带 `agent/pre-step`，0.2.x–0.3.x 均可用。

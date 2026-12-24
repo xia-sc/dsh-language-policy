@@ -156,7 +156,7 @@ function compareSemver(a, b) {
 
 /**
  * Test a version against the space-separated comparison range form used by
- * `engines.dsh`, such as `>=0.2.1-rc.5 <0.4.0-0`.
+ * `engines.dsh`, such as `>=0.2.1-rc.5 <0.5.0-0`.
  * @param version - candidate version text.
  * @param range - the comparator range.
  * @returns whether every comparator accepts the version.
@@ -384,11 +384,15 @@ check('manifest declares the client half', pkg?.dsh?.client?.platform === 'web')
 check('manifest exports the client entry', pkg?.exports?.['./client'] === './client.js')
 check('manifest has no runtime dependencies', !pkg.dependencies || Object.keys(pkg.dependencies).length === 0)
 check('manifest lists a dsh engine range', typeof pkg?.engines?.dsh === 'string')
-check('engine range admits the running 0.3.0-rc.1', satisfiesRange('0.3.0-rc.1', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits the running 0.4.0-alpha.1', satisfiesRange('0.4.0-alpha.1', pkg.engines.dsh), pkg.engines.dsh)
 check('engine range admits the last verified 0.2.3-alpha.2', satisfiesRange('0.2.3-alpha.2', pkg.engines.dsh), pkg.engines.dsh)
 check('engine range admits 0.2.1-rc.5', satisfiesRange('0.2.1-rc.5', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits 0.3.0-rc.1', satisfiesRange('0.3.0-rc.1', pkg.engines.dsh), pkg.engines.dsh)
 check('engine range admits stable 0.3.0', satisfiesRange('0.3.0', pkg.engines.dsh), pkg.engines.dsh)
-check('engine range rejects 0.4.0-rc.1', !satisfiesRange('0.4.0-rc.1', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits 0.4.0-rc.1', satisfiesRange('0.4.0-rc.1', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range admits stable 0.4.0', satisfiesRange('0.4.0', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range rejects 0.5.0-0', !satisfiesRange('0.5.0-0', pkg.engines.dsh), pkg.engines.dsh)
+check('engine range rejects 0.5.0', !satisfiesRange('0.5.0', pkg.engines.dsh), pkg.engines.dsh)
 check(
   'manifest exports locale resources and the icon',
   pkg?.exports?.['./locale/*.json'] === './locale/*.json' && pkg?.exports?.['./icon'] === './icon.svg',

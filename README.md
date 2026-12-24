@@ -38,7 +38,7 @@
 
 0.2.1 的每步提醒注册为 `ctx.systemPrompt.context({ name: 'policy:response-language-check', order: 300, ... })`。`RuntimeContextProjection.project()` 在整份 runtime-context 快照与上次保留的值相等时不会提交新消息：0.2.1-rc.5 的 `lib/index.js` 按 `retained.text` 去重，0.3.0-rc.2 的 `src/runtime-context.ts` 按 `deepEqualJson(previous, sections)` 去重。固定文本的提醒因此只在会话第一步（或其它 runtime 事实恰好变化时）写入一次，后续步骤不再追加——2026-12-16 实测：30 步的当前会话与 154 步的 cc-studio 会话都各只有 1 条 `runtime-context` 消息，里面带着这段提醒。
 
-现在改走 `agent/pre-step`：`prepend: true` 让监听器包在 waterfall 最外层，等 `next()` 把用户输入、runtime-context 快照等消息准备好之后，再把提醒追加到 `decision.messages` 末尾。消息形态与上游 `createUserMessage` 一致：`role: 'user'`、新随机 `id`、`content: [{ type: 'text', text: '<system-reminder>…</system-reminder>' }]`、`source: { kind: 'dsh-language-policy', form: 'notice', summary: '每步语言策略提醒' }`。它不经过 runtime-context 去重，每步都是一条新消息，紧邻本次生成；上游 `dsh-latest-reminder` 与 `dsh-repeat-tool-reminder` 用的也是同一事件与同样的 `notice` 来源形态。已核对 `@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 的 `lib/index.js` 同样派发 `agent/pre-step` 并把非 runtime-context 的 `decision.messages` 追加进历史，因此 0.2.x 与 0.3.x 都可用。
+现在改走 `agent/pre-step`：`prepend: true` 让监听器包在 waterfall 最外层，等 `next()` 把用户输入、runtime-context 快照等消息准备好之后，再把提醒追加到 `decision.messages` 末尾。消息形态与上游 `createUserMessage` 一致：`role: 'user'`、新随机 `id`、`content: [{ type: 'text', text: '<system-reminder>…</system-reminder>' }]`、`source: { kind: 'dsh-language-policy', form: 'notice', summary: '每步语言策略提醒' }`。它不经过 runtime-context 去重，每步都是一条新消息，紧邻本次生成；上游 `dsh-latest-reminder` 与 `dsh-repeat-tool-reminder` 用的也是同一事件与同样的 `notice` 来源形态。已核对 `@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 的 `lib/index.js` 同样派发 `agent/pre-step` 并把非 runtime-context 的 `decision.messages` 追加进历史，因此 0.2.x–0.4.x 都可用（0.4.0-alpha.1 见下方验证记录）。
 
 ### 缓存影响
 
@@ -210,6 +210,20 @@ console.log({
 
 隔离实例端到端实测（`dsh_web_isolated_login(install: link:…)`，DSH desktop 0.3.0-rc.2，不触碰现有 GUI）：发一条「用 pwsh 运行 `Write-Output ok` 并汇报」的消息，模型跑满 2 步（工具调用 + 最终回复）。该会话日志共 33 条记录，其中 `user/message` 有 **2 条** `source.kind = dsh-language-policy`、`form = notice`、`summary = 每步语言策略提醒`（seq 11 / 27，每条 88 字符），`step/start` 也是 2 次；`runtime-context` 仍只有初始的 1 条，且不再携带语言提醒。证明提醒在 0.3.0-rc.2 上确实逐 step 追加，且不靠 runtime-context 快照。
 
+### 验证记录（2026-12-24，DSH web 0.4.0-alpha.1）
+
+在隔离 `DSH_HOME` 的 web profile 里用 `link:` 安装本地插件：0.2.2 被 `incompatible-version` 拒绝（要求 `>=0.2.1-rc.5 <0.4.0-0`），放宽到 `<0.5.0-0` 的 0.2.3 安装成功。插件页显示 `v0.2.3`、三个开关和组件“运行中”；切换“每步提醒”后 `GET /dsh-language-policy/config` 返回新值，并写入隔离目录的 `config.json`；无凭据访问 GET/POST 均为 401，浏览器控制台无错误。
+
+用临时 bundle 在运行中的 Host 里调用真实 `ctx.systemPrompt.assemble({})`，返回的 11 个 section 中包含插件三处（均为 `interpolate: false`、含“简体中文”）：
+
+| section | order |
+|---|---|
+| `policy:response-language-lead` | 1 |
+| `policy:response-language-team` | 601 |
+| `policy:response-language` | 10201 |
+
+同一实例中，真实 Cordis 事件表上的 `agent/pre-step` 监听器带 `prepend: true`；调用后得到 1 条 `source.kind = dsh-language-policy`、`form = notice` 的 user 消息，带新 id 和 `<system-reminder>` 包裹。隔离 profile 没有模型凭据，所以没有发真实模型请求；验证覆盖安装、激活、Host 装配与提醒注册、Web 配置页和路由。
+
 ### 效果对照（A/B）：实测结果
 
 2026-11-04 在本机 desktop 0.2.1-rc.5 上做了 2 组 × 3 样本对照。按需求把原计划的「方案 A」换成「只靠 AGENTS.md」，两组唯一差异是系统提示词里那 189 字符的策略段（6121 − 5932），题目、模型、AGENTS.md 基线、宿主全部相同：
@@ -243,8 +257,9 @@ console.log({
 | 0.2.3-alpha.2 | ✅ 已实测 | 2026-11-23 验证：desktop profile 已加载插件行；当前会话 `system/message` 共 24 个 section，末位为 `policy:response-language`（order 10201、state active、contentIndex 23），策略文本在场；`DEPLOYMENT_PERSONA_SUFFIX` 仍为 10200，`section()` / `getSectionOrder()` / `ctx.effect()` 签名未变。v0.2.2-rc.1 → v0.2.3-alpha.1 的 75 条破坏项里只有 2 条与本插件表面相交（章节化 `system/message`、Loader 条目校验），都不需要改运行时代码 |
 | 0.3.0-rc.1 | ✅ 已实测 | 2026-12-12 验证：修复只改 `engines.dsh`（`<0.3.0-0` → `<0.4.0-0`），运行时代码一行未动。逐行核对 0.3.0-rc.1 的 `@deepseek-ai/dsh-system-prompt`（`section()` / `getSectionOrder()` / `context()`，只新增可选 `required`）、`@deepseek-ai/dsh-host-webserver`（`register({ kind, path, handler, auth })` 与 `'required'` 策略）、Client 模板的 `__ModuleLoader__` 形态与 `plugins.bundle.config` 槽位，均未变；v0.2.3-alpha.2 → v0.3.0-rc.1 的升级指引没有一条命中本插件的表面 |
 | 0.3.0-rc.2 | ✅ 已实测（0.2.2） | 2026-12-16：核对安装包 `dsh-agent-loop/src/runtime-context.ts`（快照去重）、`src/agent.ts`（`step()` 对 `decision.messages` 的提交）与 `dsh-agent/src/runtime-types.ts`（`agent/pre-step` 的 `{ agent, messages, turn, step, signal, modelSelection }` 负载和 `next`）。0.2.2 改用 `agent/pre-step` 追加每条 notice；冒烟测试 85 项通过；隔离实例 2 步会话写出 2 条逐 step notice（见上一节） |
+| 0.4.0-alpha.1 | ✅ 已实测（0.2.3） | 2026-12-24：`engines.dsh` 放宽到 `<0.5.0-0`，运行时源码未改。核对安装包 `dsh-system-prompt` 的 `section()` / `getSectionOrder()`（两个 order 仍为 600 / 10200）、`dsh-agent` 的 `agent/pre-step`、`dsh-host-webserver` 的 `register()`、`dsh-client-modules` 的 `__ModuleLoader__.load`、`dsh-client-ui-plugin-manager` 的 `plugins.bundle.config` 与 `dsh-client-locale` 的 `register()` / `bind()`。0.4 升级项中只有 Cordis 监听器选项变更命中本插件表面，而代码本来就用对象 `{ prepend: true }`；其余指引项（关联服务键名、Agent 工厂、Workspace、模型目录等）与本插件无关。隔离 web profile 的安装、配置页、路由、真实 `systemPrompt.assemble()` 三处 section 与 `agent/pre-step` 提醒均已实测通过；未发真实模型请求（隔离 profile 无凭据） |
 
-插件依赖的 API 只有：`ctx.systemPrompt.section()`、`getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX')`、`ctx.effect()`、`ctx.on('agent/pre-step', handler, { prepend: true })`，以及 `dsh-language-policy` client 用到的 `webServer.register()`；不 import 任何 DSH 包，因此不受 cordis 小版本升级影响。`agent/pre-step` 在 `@deepseek-ai/dsh-agent-loop@0.2.1-rc.5` 的 `lib/index.js` 中已存在（本次核对），0.2.x 与 0.3.x 都能收到事件。`engines.dsh` 声明为 `>=0.2.1-rc.5 <0.4.0-0`，覆盖 0.2.x 与 0.3.x；DSH 按含预发布的方式匹配，`0.2.3-alpha.2`、`0.3.0-rc.1`、`0.3.0-rc.2` 均通过范围检查。0.3.0-rc.1 原本被 `<0.3.0-0` 挡在门外（`incompatible-version`），抬到 `<0.4.0-0` 即可，不需要版本豁免。
+插件依赖的 API 只有：`ctx.systemPrompt.section()`、`getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX')`、`getSectionOrder('TEAM_POLICY')`、`ctx.effect()`、`ctx.on('agent/pre-step', handler, { prepend: true })`，以及 Host 的 `webServer.register()` 和 Client 的 `__ModuleLoader__.load`、`slots.register()`、`locale.register()` / `bind()`；不 import 任何 DSH 包。`engines.dsh` 声明为 `>=0.2.1-rc.5 <0.5.0-0`，覆盖 0.2.x、0.3.x 与 0.4.x；DSH 按含预发布的方式匹配，`0.2.3-alpha.2`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.4.0-alpha.1` 均通过范围检查。0.4.x 后续版本在范围内但未单独实测；需要版本豁免的旧版本问题（`incompatible-version`）应通过修正范围解决，不申请版本豁免。
 
 已知例外（与版本无关）：`minimal` preset 的 persona 使用 `complete: true`，会整体覆盖系统提示词，本插件的三处 section 在该 preset 下不生效；每步 `agent/pre-step` 通知不受影响，仍会追加。`standard` / `ptc` / `cordis` / `cc` 都是拼装式，三处 section 正常生效。
 
